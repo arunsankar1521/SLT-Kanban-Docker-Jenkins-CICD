@@ -8,6 +8,7 @@ pipeline {
     }
 
     stages {
+
         stage('Checkout') {
             steps {
                 git branch: 'main',
@@ -35,6 +36,7 @@ pipeline {
                     )
                 ]) {
                     sh '''
+                        set -e
                         echo "$DOCKER_PASS" | docker login \
                         -u "$DOCKER_USER" --password-stdin
 
@@ -44,6 +46,87 @@ pipeline {
                         docker logout
                     '''
                 }
+            }
+        }
+
+        stage('Deploy to EC2') {
+            steps {
+                sh '''
+                    set -e
+
+                    IMAGE="${DOCKER_IMAGE}:${BUILD_NUMBER}"
+                    BACKUP="${CONTAINER_NAME}-backup-${BUILD_NUMBER}"
+
+                    echo "Pulling new Docker image..."
+                    docker pull "$IMAGE"
+
+                    echo "Backing up existing container..."
+
+                    if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+                        docker stop "$CONTAINER_NAME"
+                        docker rename "$CONTAINER_NAME" "$BACKUP"
+                    fi
+
+                    echo "Starting new container..."
+
+                    if ! docker run -d \
+                        --name "$CONTAINER_NAME" \
+                        --restart unless-stopped \
+                        --memory=512m \
+                        --cpus=1 \
+                        -p 80:8080 \
+                        "$IMAGE"; then
+
+                        echo "Deployment failed. Restoring old container..."
+
+                        if docker inspect "$BACKUP" >/dev/null 2>&1; then
+                            docker rename "$BACKUP" "$CONTAINER_NAME"
+                            docker start "$CONTAINER_NAME"
+                        fi
+
+                        exit 1
+                    fi
+
+                    echo "Checking application health..."
+
+                    STATUS=""
+
+                    for i in $(seq 1 30); do
+                        STATUS=$(docker inspect \
+                            --format='{{.State.Health.Status}}' \
+                            "$CONTAINER_NAME" 2>/dev/null || true)
+
+                        if [ "$STATUS" = "healthy" ]; then
+                            break
+                        fi
+
+                        sleep 2
+                    done
+
+                    if [ "$STATUS" != "healthy" ]; then
+
+                        echo "Health check failed!"
+                        docker logs "$CONTAINER_NAME" || true
+                        docker rm -f "$CONTAINER_NAME" || true
+
+                        echo "Rolling back..."
+
+                        if docker inspect "$BACKUP" >/dev/null 2>&1; then
+                            docker rename "$BACKUP" "$CONTAINER_NAME"
+                            docker start "$CONTAINER_NAME"
+                        fi
+
+                        exit 1
+                    fi
+
+                    echo "New application is healthy!"
+
+                    if docker inspect "$BACKUP" >/dev/null 2>&1; then
+                        docker rm -f "$BACKUP"
+                    fi
+
+                    echo "Deployment completed successfully!"
+                '''
             }
         }
     }
