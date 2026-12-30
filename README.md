@@ -24,3 +24,4 @@ Install dependencies:
 ```bash
 npm install
 Webhook test
+Polling test successful
