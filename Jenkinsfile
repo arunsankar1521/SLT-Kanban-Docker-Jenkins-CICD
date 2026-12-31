@@ -4,7 +4,9 @@ pipeline {
     environment {
         DOCKER_IMAGE = 'arunsankarr/slt-kanban'
         DOCKER_CREDENTIALS = 'dockerhub-creds'
-        CONTAINER_NAME = 'slt-kanban-container'
+        DOCKER_NETWORK = 'slt-kanban-network'
+        PROXY_CONTAINER = 'slt-kanban-proxy'
+        PROXY_CONFIG = '/home/ubuntu/kanban-dashboard/nginx-proxy/default.conf'
     }
 
     stages {
@@ -49,52 +51,52 @@ pipeline {
             }
         }
 
-        stage('Deploy to EC2') {
+        stage('Blue-Green Deployment') {
             steps {
                 sh '''
-                    set -e
+                    set -eu
 
                     IMAGE="${DOCKER_IMAGE}:${BUILD_NUMBER}"
-                    BACKUP="${CONTAINER_NAME}-backup-${BUILD_NUMBER}"
 
-                    echo "Pulling new Docker image..."
-                    docker pull "$IMAGE"
+                    CURRENT=$(grep -o 'proxy_pass http://[^:]*' "$PROXY_CONFIG" | head -1)
 
-                    echo "Backing up existing container..."
-
-                    if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
-                        docker stop "$CONTAINER_NAME"
-                        docker rename "$CONTAINER_NAME" "$BACKUP"
-                    fi
-
-                    echo "Starting new container..."
-
-                    if ! docker run -d \
-                        --name "$CONTAINER_NAME" \
-                        --restart unless-stopped \
-                        --memory=512m \
-                        --cpus=1 \
-                        -p 80:8080 \
-                        "$IMAGE"; then
-
-                        echo "Deployment failed. Restoring old container..."
-
-                        if docker inspect "$BACKUP" >/dev/null 2>&1; then
-                            docker rename "$BACKUP" "$CONTAINER_NAME"
-                            docker start "$CONTAINER_NAME"
-                        fi
-
+                    if [ "$CURRENT" = "proxy_pass http://slt-kanban-green" ]; then
+                        TARGET="blue"
+                        OLD="green"
+                    elif [ "$CURRENT" = "proxy_pass http://slt-kanban-blue" ]; then
+                        TARGET="green"
+                        OLD="blue"
+                    else
+                        echo "ERROR: Unknown active environment"
                         exit 1
                     fi
 
-                    echo "Checking application health..."
+                    TARGET_CONTAINER="slt-kanban-${TARGET}"
+                    OLD_CONTAINER="slt-kanban-${OLD}"
+
+                    echo "Active: $OLD"
+                    echo "Deploying new version to: $TARGET"
+
+                    docker pull "$IMAGE"
+
+                    docker rm -f "$TARGET_CONTAINER" 2>/dev/null || true
+
+                    docker run -d \
+                        --name "$TARGET_CONTAINER" \
+                        --network "$DOCKER_NETWORK" \
+                        --restart unless-stopped \
+                        --memory=512m \
+                        --cpus=1 \
+                        "$IMAGE"
+
+                    echo "Waiting for health check..."
 
                     STATUS=""
 
                     for i in $(seq 1 30); do
                         STATUS=$(docker inspect \
                             --format='{{.State.Health.Status}}' \
-                            "$CONTAINER_NAME" 2>/dev/null || true)
+                            "$TARGET_CONTAINER" 2>/dev/null || true)
 
                         if [ "$STATUS" = "healthy" ]; then
                             break
@@ -104,28 +106,50 @@ pipeline {
                     done
 
                     if [ "$STATUS" != "healthy" ]; then
-
-                        echo "Health check failed!"
-                        docker logs "$CONTAINER_NAME" || true
-                        docker rm -f "$CONTAINER_NAME" || true
-
-                        echo "Rolling back..."
-
-                        if docker inspect "$BACKUP" >/dev/null 2>&1; then
-                            docker rename "$BACKUP" "$CONTAINER_NAME"
-                            docker start "$CONTAINER_NAME"
-                        fi
-
+                        echo "New container health check failed!"
+                        docker logs "$TARGET_CONTAINER" || true
+                        docker rm -f "$TARGET_CONTAINER" || true
                         exit 1
                     fi
 
-                    echo "New application is healthy!"
+                    echo "New container is healthy!"
 
-                    if docker inspect "$BACKUP" >/dev/null 2>&1; then
-                        docker rm -f "$BACKUP"
+                    cp "$PROXY_CONFIG" "${PROXY_CONFIG}.backup"
+
+                    sed -i \
+                        "s/slt-kanban-${OLD}:8080/slt-kanban-${TARGET}:8080/" \
+                        "$PROXY_CONFIG"
+
+                    if ! docker exec "$PROXY_CONTAINER" nginx -t; then
+                        echo "Nginx configuration invalid. Rolling back..."
+                        cp "${PROXY_CONFIG}.backup" "$PROXY_CONFIG"
+                        exit 1
                     fi
 
-                    echo "Deployment completed successfully!"
+                    if ! docker exec "$PROXY_CONTAINER" nginx -s reload; then
+                        echo "Nginx reload failed. Rolling back..."
+                        cp "${PROXY_CONFIG}.backup" "$PROXY_CONFIG"
+                        docker exec "$PROXY_CONTAINER" nginx -s reload
+                        exit 1
+                    fi
+
+                    echo "Traffic switched to $TARGET"
+
+                    sleep 3
+
+                    if ! curl -fsS http://localhost/ >/dev/null; then
+                        echo "Application validation failed. Rolling back..."
+                        cp "${PROXY_CONFIG}.backup" "$PROXY_CONFIG"
+                        docker exec "$PROXY_CONTAINER" nginx -t
+                        docker exec "$PROXY_CONTAINER" nginx -s reload
+                        exit 1
+                    fi
+
+                    rm -f "${PROXY_CONFIG}.backup"
+
+                    echo "Blue-Green deployment successful!"
+                    echo "Active environment: $TARGET"
+                    echo "Previous environment retained for rollback."
                 '''
             }
         }
